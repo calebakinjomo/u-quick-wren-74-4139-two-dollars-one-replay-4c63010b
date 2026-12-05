@@ -89,8 +89,8 @@ export interface Params {
 export const DEFAULT_PARAMS: Params = {
   minAgeSlots: 5,
   maxAgeSlots: 20,
-  minBuyers: 9,
-  minTrades: 12,
+  minBuyers: 15,
+  minTrades: 15,
   minBuyDominance: 1.5,
   minRealSol: 2,
   maxRealSol: 60,

@@ -39,10 +39,10 @@ node cli/makefun.mjs grade-local --kit . --bot /path/to/this/repo --driver proce
 
 | Metric | Value |
 | --- | --- |
-| Net PnL | +0.094 SOL |
-| Fills / coins / round trips | 71 / 34 / 34 |
-| Win rate | 20.6% |
-| Max drawdown | 0.3% |
+| Net PnL | +0.096 SOL |
+| Fills / coins / round trips | 99 / 48 / 48 |
+| Win rate | 25.0% |
+| Max drawdown | 0.5% |
 | Guardrails | met |
 
 ## License

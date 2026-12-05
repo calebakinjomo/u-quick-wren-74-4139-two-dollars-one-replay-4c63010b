@@ -57,6 +57,8 @@ export interface Params {
   trailDrop: number;
   /** Exit after holding this many slots (unless the trailing arm is active and we are up). */
   maxHoldSlots: number;
+  /** Hold limit for rq-entry positions (they ride toward completion). */
+  rqMaxHoldSlots: number;
   /** Exit when no trade has hit the coin for this many slots. */
   staleSlots: number;
   /** A single sell of at least this (SOL) while held exits the position. */
@@ -71,6 +73,11 @@ export interface Params {
   /** Slippage tolerance (bps) on buys and sells. */
   buySlippageBps: number;
   sellSlippageBps: number;
+  /** Second entry mode: buy a coin the first time its real SOL crosses rqEntrySol (0 = off).
+   *  Coins that have already accumulated this much real SOL are proven survivors; the
+   *  trailing exit then rides the run toward completion. */
+  rqEntrySol: number;
+  rqEntryStakeSol: number;
   /** Guardrail backstop: if round trips lag this count late in the run, open tiny probes. */
   targetCoins: number;
   probeAfterSlots: number;
@@ -82,8 +89,8 @@ export interface Params {
 export const DEFAULT_PARAMS: Params = {
   minAgeSlots: 5,
   maxAgeSlots: 20,
-  minBuyers: 12,
-  minTrades: 20,
+  minBuyers: 9,
+  minTrades: 12,
   minBuyDominance: 1.5,
   minRealSol: 2,
   maxRealSol: 60,
@@ -101,11 +108,14 @@ export const DEFAULT_PARAMS: Params = {
   trailArm: 0.3,
   trailDrop: 0.25,
   maxHoldSlots: 1200,
+  rqMaxHoldSlots: 6000,
   staleSlots: 600,
   bigSellSol: 2,
   bigSellShare: 0.5,
   partialAt: 0.6,
   partialShare: 0.5,
+  rqEntrySol: 0,
+  rqEntryStakeSol: 0.08,
   maxExposureSol: 1,
   buySlippageBps: 10_000,
   sellSlippageBps: 10_000,
@@ -151,6 +161,8 @@ interface Coin {
   /** Decided once, for good: scouted, rejected, or exited. */
   decided: boolean;
   scoutPrice: number;
+  /** Real SOL already crossed the rq-entry threshold (one shot per coin). */
+  rqCrossed: boolean;
 }
 
 interface Held {
@@ -165,6 +177,8 @@ interface Held {
   exiting: boolean;
   lastTradeSlot: number;
   tookPartial: boolean;
+  /** Slots this position may be held (scout vs rq-entry). */
+  holdSlots: number;
 }
 
 /** Debug counters (read by the offline runner; harmless in the graded run). */
@@ -197,7 +211,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       c = {
         createdSlot: -1, creator: '', createPrice: 0, devBuySol: 0, devSold: false,
         buyers: new Set(), buySol: 0, sellSol: 0, trades: 0, biggestSellSol: 0,
-        lastTradeSlot: -1, recent: [], decided: false, scoutPrice: 0,
+        lastTradeSlot: -1, recent: [], decided: false, scoutPrice: 0, rqCrossed: false,
       };
       coins.set(mint, c);
     }
@@ -339,7 +353,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value <= h.peakValue * (1 - p.trailDrop)) { exit = true; reason = 'trail'; } // trailing
         if (!exit && bigSellNow.has(mint)) { exit = true; reason = 'bigSell'; } // creator or whale sold
         if (!exit && now - h.lastTradeSlot >= p.staleSlots) { exit = true; reason = 'stale'; } // gone quiet
-        if (!exit && now - h.openedSlot >= p.maxHoldSlots && value < cost * (1 + p.trailArm)) { exit = true; reason = 'time'; } // time out
+        if (!exit && now - h.openedSlot >= h.holdSlots && value < cost * (1 + p.trailArm)) { exit = true; reason = 'time'; } // time out
         if (h.peakValue >= cost * (1 + p.trailArm)) { armedMints.add(mint); DEBUG.armed = armedMints.size; }
         // Partial take-profit: bank half once the position is up partialAt, keep the rest running.
         if (!exit && p.partialAt > 0 && !h.tookPartial && value >= cost * (1 + p.partialAt) && !pendingSell.has(mint)) {
@@ -389,7 +403,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: p.sellSlippageBps });
       }
 
-      // --- 3. New scout entries on coins that traded this batch.
+      // --- 3. New entries on coins that traded this batch: launch scouts first,
+      // then the rq-crossing entry for proven survivors.
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
       for (const mint of touched) {
@@ -400,18 +415,28 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const c = coins.get(mint)!;
         const price = Number(curve.virtual_quote_reserves) / Math.max(1, Number(curve.virtual_token_reserves));
         const realSol = Number(curve.real_quote_reserves) / LAMPORTS;
-        if (!qualifies(c, now, price, realSol)) continue;
+        let stake = 0;
+        let holdSlots = p.maxHoldSlots;
+        if (qualifies(c, now, price, realSol)) {
+          stake = p.scoutSol;
+        } else if (p.rqEntrySol > 0 && !c.decided && !c.rqCrossed && realSol >= p.rqEntrySol) {
+          stake = p.rqEntryStakeSol;
+          holdSlots = p.rqMaxHoldSlots;
+        }
+        if (stake <= 0) continue;
         const sizeCap = Number(state.maxBuyLamports(mint)) / LAMPORTS * 0.97;
-        let amount = Math.min(p.scoutSol, sizeCap, p.maxExposureSol - exposure);
+        let amount = Math.min(stake, sizeCap, p.maxExposureSol - exposure);
         if (amount > free - txSol) amount = free - txSol;
         if (amount < 0.01) continue;
         orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount * LAMPORTS)), max_slippage_bps: p.buySlippageBps });
         DEBUG.scouts++;
         c.decided = true;
         c.scoutPrice = price;
+        c.rqCrossed = true;
         held.set(mint, {
           openedSlot: now, entryPrice: price, peakValue: 0, invested: amount,
           added: false, exiting: false, lastTradeSlot: now, tookPartial: false,
+          holdSlots,
         });
         free -= amount + txSol;
         exposure += amount;
